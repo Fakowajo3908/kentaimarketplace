@@ -1,4 +1,4 @@
-// STORE FEATURE: Updated feed.js with Store link integration, Priority Sorting, 90-day visibility, Image filtering, and Normalized Categories
+// STORE FEATURE: Updated feed.js with Store link integration, Priority Sorting, image fallbacks, and Normalized Categories
 window.feedModule = {
   currentCategory: 'All',
   currentPriceFilter: 'all',
@@ -9,10 +9,24 @@ window.feedModule = {
   currentPage: 1,
   timerIntervalId: null,
 
+  getListingImage(item) {
+    const candidates = [
+      item.imageUrl,
+      ...(Array.isArray(item.images) ? item.images : []),
+      item.imageURL,
+      item.image,
+      item.photoUrl,
+      item.photoURL,
+      ...(Array.isArray(item.imageUrls) ? item.imageUrls : [])
+    ].filter(value => typeof value === 'string').map(value => value.trim()).filter(Boolean);
+
+    return candidates.find(value => !value.toLowerCase().includes('placeholder')) || candidates[0] || '';
+  },
+
   async fetchAndRender() {
     try {
-      document.getElementById('loadingState').classList.remove('hidden');
-      
+      document.getElementById('loadingState')?.classList.remove('hidden');
+
       // Check for missing phone number if user has a store
       const user = window.firebaseApp.auth.currentUser;
       if (user) {
@@ -32,10 +46,12 @@ window.feedModule = {
       }
 
       const snapshot = await window.firebaseApp.db.collection('listings').get();
-      
+
       // Normalize category names to prevent duplicates like "Electronics" and "electronics"
       this.allListings = snapshot.docs.map(doc => {
-          const data = doc.id ? { id: doc.id, ...doc.data() } : doc.data();
+          const data = { id: doc.id, ...doc.data() };
+          const displayImage = this.getListingImage(data);
+          if (displayImage) data.imageUrl = displayImage;
           if (data.category) {
               data.category = data.category.trim();
               // Capitalize first letter of each word for consistency
@@ -49,7 +65,7 @@ window.feedModule = {
       this.renderCategoryTabs();
       this.renderFeed();
       this.startGlobalTimers();
-      
+
       const currentUser = window.firebaseApp.auth.currentUser;
       if (currentUser) {
           const userDoc = await window.firebaseApp.db.collection("users").doc(currentUser.uid).get();
@@ -58,13 +74,18 @@ window.feedModule = {
           if (display) display.textContent = points;
       }
 
-      document.getElementById('loadingState').classList.add('hidden');
-      
+      document.getElementById('loadingState')?.classList.add('hidden');
+
       // Fetch stores in the background (non-blocking)
       this.fetchAndRenderStores().catch(e => console.error('Error loading stores:', e));
-    } catch (e) { 
+    } catch (e) {
       console.error('Error:', e);
-      document.getElementById('loadingState').classList.add('hidden');
+      document.getElementById('loadingState')?.classList.add('hidden');
+      const emptyState = document.getElementById('emptyState');
+      if (emptyState) {
+        emptyState.innerHTML = '<p class="text-red-500 text-sm">Could not load products. Please refresh and try again.</p>';
+        emptyState.classList.remove('hidden');
+      }
     }
   },
 
@@ -76,7 +97,7 @@ window.feedModule = {
 
   renderFeed() {
     let listings = this.allListings;
-    
+
     // Track daily impressions
     const todayKey = (id) => `lastDailyImpression_${id}`;
     listings.forEach(item => {
@@ -116,29 +137,23 @@ window.feedModule = {
     }
 
     const now = Date.now();
-    const NINETY_DAYS_MS = 90 * 24 * 60 * 60 * 1000;
 
-    // Visibility Rules
+    // Visibility Rules: listings remain visible regardless of their age.
     const activeListings = listings.filter(item => {
-        if (!item.imageUrl || item.imageUrl.trim() === "" || item.imageUrl.includes("placeholder")) {
-            return false;
-        }
+        const displayImage = this.getListingImage(item);
+        if (displayImage) item.imageUrl = displayImage;
+        else return false;
 
-        const createdAt = item.createdAt?.seconds ? item.createdAt.seconds * 1000 : (item.createdAt || 0);
-        const isWithin90Days = (now - createdAt) <= NINETY_DAYS_MS;
-        
-        const isNotExpired = (item.promotionEndDate === 0 || !item.promotionEndDate || this.normalizePromotionEnd(item.promotionEndDate) > now);
-        
         if ('isLive' in item) {
             const paymentApproved = item.paymentStatus === 'successful' || item.paymentStatus === 'not-required' || item.paymentStatus === 'free' || item.paymentStatus === 'points';
-            return item.isLive === true && paymentApproved && isWithin90Days;
+            return item.isLive === true && paymentApproved;
         }
-        
-        return isWithin90Days;
+
+        return true;
     });
 
     const flashSales = activeListings.filter(item => item.isFlashSale && this.normalizePromotionEnd(item.promotionEndDate) > now);
-    
+
     let regular = activeListings.filter(item => !item.isFlashSale);
 
     regular.sort((a, b) => {
@@ -178,7 +193,7 @@ window.feedModule = {
     if (this.currentPage < 1) this.currentPage = 1;
     const start = (this.currentPage - 1) * this.pageSize;
     const pageItems = regular.slice(start, start + this.pageSize);
-    
+
     feedContainer.innerHTML = pageItems.map(item => this.renderCard(item, item.isPromoted)).join('');
     this.renderPagination(totalPages);
 
@@ -196,7 +211,7 @@ window.feedModule = {
     const container = document.getElementById('paginationContainer');
     if (!container) return;
     if (totalPages <= 1) { container.innerHTML = ''; return; }
-    
+
     let html = `
       <button onclick="window.feedModule.goToPage(${this.currentPage - 1})" ${this.currentPage === 1 ? 'disabled' : ''} class="nav-btn">
         <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-width="3" d="M15 19l-7-7 7-7"/></svg>
@@ -243,22 +258,23 @@ window.feedModule = {
 
   renderCard(item, isPromoted) {
     const symbol = this.getCurrencySymbol(item.currency || item.currencyCode);
+    const imageUrl = this.getListingImage(item);
     const now = Date.now();
     const promotionEnd = this.normalizePromotionEnd(item.promotionEndDate);
     const isActuallyPromoted = isPromoted && promotionEnd > now;
-    
+
     const originalPrice = item.originalPrice || 0;
     const currentPrice = item.price || 0;
     const hasDiscount = originalPrice > currentPrice;
     const discountPercent = item.discountPercentage || (hasDiscount ? Math.round((1 - currentPrice/originalPrice) * 100) : 0);
-    
+
     const storeLink = item.storeSlug ? `store-view.html?storeSlug=${encodeURIComponent(item.storeSlug)}` : null;
     const storeName = item.storeName || 'Unknown Store';
-    
+
     return `
       <div class="bg-white rounded shadow-sm p-2 cursor-pointer hover:shadow-md transition" onclick="window.feedModule.trackClick('${item.id}')">
         <div class="aspect-square mb-2 bg-slate-50 flex items-center justify-center overflow-hidden relative">
-            <img src="${item.imageUrl}" class="w-full h-full object-contain" onerror="this.src='https://via.placeholder.com/200?text=No+Image'">
+            <img src="${imageUrl}" class="w-full h-full object-contain" onerror="this.onerror=null;this.src='https://via.placeholder.com/200?text=Image+Unavailable'">
             ${hasDiscount ? `<span class="absolute top-1 right-1 bg-red-600 text-white text-[8px] font-black px-1.5 py-0.5 rounded shadow-sm">-${discountPercent}%</span>` : ''}
         </div>
         <h3 class="text-[10px] font-bold truncate uppercase text-slate-800">${item.title}</h3>
@@ -284,22 +300,23 @@ window.feedModule = {
 
   renderFlashCard(item) {
     const symbol = this.getCurrencySymbol(item.currency || item.currencyCode);
+    const imageUrl = this.getListingImage(item);
     const now = Date.now();
     const promotionEnd = this.normalizePromotionEnd(item.promotionEndDate);
     const isActive = promotionEnd > now;
-    
+
     const originalPrice = item.originalPrice || 0;
     const currentPrice = item.price || 0;
     const hasDiscount = originalPrice > currentPrice;
     const discountPercent = item.discountPercentage || (hasDiscount ? Math.round((1 - currentPrice/originalPrice) * 100) : 0);
-    
+
     const storeLink = item.storeSlug ? `store-view.html?storeSlug=${encodeURIComponent(item.storeSlug)}` : null;
     const storeName = item.storeName || 'Unknown Store';
-    
+
     return `
       <div class="min-w-[120px] bg-white rounded p-2 border hover:shadow-sm transition" onclick="window.feedModule.trackClick('${item.id}')">
         <div class="aspect-square mb-1 relative">
-            <img src="${item.imageUrl}" class="w-full h-full object-contain">
+            <img src="${imageUrl}" class="w-full h-full object-contain" onerror="this.onerror=null;this.src='https://via.placeholder.com/200?text=Image+Unavailable'">
             ${hasDiscount ? `<span class="absolute top-0 right-0 bg-red-600 text-white text-[7px] font-black px-1 py-0.5 rounded">-${discountPercent}%</span>` : ''}
         </div>
         <p class="text-[9px] font-bold truncate text-slate-700 uppercase">${item.title}</p>
@@ -440,7 +457,7 @@ window.feedModule = {
   renderStoreCard(store) {
     const initials = store.storeInitial || (store.storeName || 'S').charAt(0).toUpperCase();
     const storeLink = `store-view.html?storeSlug=${encodeURIComponent(store.storeSlug)}`;
-    
+
     return `
       <div class="bg-slate-50 rounded-xl p-4 border border-slate-100 hover:shadow-md transition cursor-pointer" onclick="location.href='${storeLink}'">
         <div class="flex items-center gap-4 mb-3">
@@ -452,7 +469,7 @@ window.feedModule = {
             <p class="text-[10px] text-blue-600 font-bold uppercase tracking-widest">${store.storeCategory || 'General Store'}</p>
           </div>
         </div>
-        
+
         <div class="space-y-1.5 border-t border-slate-200 pt-3">
           <div class="flex items-center gap-2 text-slate-600">
             <svg class="w-3 h-3 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-width="2.5" d="M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z"/></svg>
@@ -463,7 +480,7 @@ window.feedModule = {
             <span class="text-[10px] font-bold">${store.storePhone}</span>
           </div>
         </div>
-        
+
         <div class="mt-4 flex items-center justify-between">
           <div class="flex items-center gap-1">
             <span class="text-xs font-black text-slate-900">${store.totalProducts || 0}</span>
@@ -488,5 +505,3 @@ window.feedModule = {
     }, 1000);
   }
 };
-
-window.feedModule.fetchAndRender();
