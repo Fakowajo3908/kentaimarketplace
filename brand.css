@@ -1,0 +1,81 @@
+:root {
+  --kentai-orange: #FE7C0D;
+  --kentai-orange-hover: #E66F05;
+  --kentai-orange-soft: #FFF3E8;
+  --kentai-charcoal: #364252;
+  --kentai-muted: #CBD5E1;
+}
+
+/* Replace solid blue accents with the Kentai orange */
+[class~="bg-blue-500"],
+[class~="bg-blue-600"],
+[class~="bg-blue-700"] {
+  background-color: var(--kentai-orange) !important;
+}
+
+[class~="hover:bg-blue-600"]:hover,
+[class~="hover:bg-blue-700"]:hover {
+  background-color: var(--kentai-orange-hover) !important;
+}
+
+/* Use charcoal for the Featured Stores header */
+#featuredStoresSection [class~="bg-blue-600"] {
+  background-color: var(--kentai-charcoal) !important;
+}
+
+/* Turn pale blue surfaces into pale orange */
+[class~="bg-blue-50"],
+[class~="bg-blue-100"] {
+  background-color: var(--kentai-orange-soft) !important;
+}
+
+/* Replace blue text accents */
+[class~="text-blue-500"],
+[class~="text-blue-600"],
+[class~="text-blue-700"],
+[class~="hover:text-blue-600"]:hover,
+[class~="hover:text-blue-800"]:hover {
+  color: var(--kentai-orange) !important;
+}
+
+/* Keep small text readable on dark blue/charcoal backgrounds */
+[class~="text-blue-100"] {
+  color: var(--kentai-muted) !important;
+}
+
+/* Replace blue borders */
+[class~="border-blue-50"],
+[class~="border-blue-200"],
+[class~="hover:border-blue-200"]:hover {
+  border-color: #FED7AA !important;
+}
+
+/* Turn the homepage's blue gradient into a logo-colour gradient */
+[class~="from-blue-500"][class~="to-blue-600"] {
+  background-image: linear-gradient(
+    110deg,
+    var(--kentai-orange),
+    var(--kentai-charcoal)
+  ) !important;
+}
+
+/* Replace indigo in the seller-contact panel with charcoal */
+[class~="bg-indigo-900"] {
+  background-color: var(--kentai-charcoal) !important;
+}
+
+[class~="text-indigo-900"] {
+  color: var(--kentai-charcoal) !important;
+}
+
+[class~="text-indigo-300"] {
+  color: #FED7AA !important;
+}
+
+[class~="hover:bg-indigo-50"]:hover {
+  background-color: #F8FAFC !important;
+}
+
+[class~="focus:ring-indigo-600"]:focus {
+  --tw-ring-color: var(--kentai-orange) !important;
+}
