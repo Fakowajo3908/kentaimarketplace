@@ -1,4 +1,4 @@
-const CACHE_NAME = 'kentai-cache-v2';
+const CACHE_NAME = 'kentai-cache-v3';
 const urlsToCache = [
   '/',
   '/index.html',
@@ -7,6 +7,7 @@ const urlsToCache = [
   '/upload.html',
   '/item-detail.html',
   '/my-listings.html',
+  '/my-listings.js',
   '/utils.js',
   '/auth.js',
   '/feed.js',
