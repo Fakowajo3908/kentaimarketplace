@@ -41,24 +41,42 @@ window.flushPendingMetrics = async function() {
     for (const m of pending) {
       try {
         const field = (m.type === 'click' ? 'clicks' : (m.type === 'impression' ? 'impressions' : m.type + 's'));
-        // 1) update aggregate counter on the listing
-        await db.collection('listings').doc(m.itemId).update({
-          [field]: firebase.firestore.FieldValue.increment(m.count || 1)
-        });
-        // 2) Also record a per-day metric document under listings/{id}/metrics/{YYYY-MM-DD}
+        const count = m.type === 'impression' && Number(m.count) === 5
+          ? 1
+          : (Number(m.count) || 1);
         try {
           const d = new Date(m.ts || Date.now());
           const dateKey = d.toISOString().slice(0,10); // YYYY-MM-DD
-          const metricsRef = db.collection('listings').doc(m.itemId).collection('metrics').doc(dateKey);
-          // Use set with merge so we create the doc if missing and increment the counter
-          await metricsRef.set({ [field]: firebase.firestore.FieldValue.increment(m.count || 1) }, { merge: true });
+          const listingRef = db.collection('listings').doc(m.itemId);
+          const metricsRef = listingRef.collection('metrics').doc(dateKey);
+          const increment = firebase.firestore.FieldValue.increment(count);
+
+          // Update the listing total and daily record atomically. Legacy daily
+          // impressions were stored in units of five; preserve their normalized
+          // value separately before recording new one-view events.
+          await db.runTransaction(async transaction => {
+            if (m.type === 'impression') {
+              const metricsSnapshot = await transaction.get(metricsRef);
+              const existing = metricsSnapshot.exists ? metricsSnapshot.data() : {};
+              const legacyImpressions = existing.legacyImpressions !== undefined
+                ? Number(existing.legacyImpressions || 0)
+                : Number(existing.impressions || 0) / 5;
+              transaction.update(listingRef, { impressions: increment });
+              transaction.set(metricsRef, {
+                legacyImpressions,
+                views: increment
+              }, { merge: true });
+            } else {
+              transaction.update(listingRef, { [field]: increment });
+              transaction.set(metricsRef, { [field]: increment }, { merge: true });
+            }
+          });
         } catch (e) {
-          // don't fail the whole operation if per-day logging fails
-          console.error('Failed writing per-day metric', m, e);
+          console.error('Failed writing metric', m, e);
+          toKeep.push(m);
         }
       } catch (e) {
         console.error('Failed sending pending metric', m, e);
-        toKeep.push(m);
       }
     }
     if (toKeep.length) localStorage.setItem('pendingMetrics', JSON.stringify(toKeep));
@@ -68,30 +86,37 @@ window.flushPendingMetrics = async function() {
   }
 };
 
-// Helper: get listing impressions/clicks totals for last `days` days
+// Helper: get daily listing views/clicks for the last `days` days.
 window.firebaseApp.getListingImpressions = async function(listingId, days = 7) {
+  const results = { impressions: 0, clicks: 0, daily: {} };
   try {
-    const results = { impressions: 0, clicks: 0 };
-    const now = new Date();
-    for (let i = 0; i < days; i++) {
-      const d = new Date(now.getTime() - (i * 24 * 60 * 60 * 1000));
-      const dateKey = d.toISOString().slice(0,10);
-      try {
-        const doc = await db.collection('listings').doc(listingId).collection('metrics').doc(dateKey).get();
-        if (doc.exists) {
-          const data = doc.data();
-          results.impressions += Number(data.impressions || 0);
-          results.clicks += Number(data.clicks || 0);
-        }
-      } catch (e) {
-        console.error('Error reading per-day metric', listingId, dateKey, e);
-      }
-    }
-    return results;
+    const endDate = new Date();
+    const startDate = new Date(endDate);
+    startDate.setUTCDate(startDate.getUTCDate() - Math.max(0, Number(days) - 1));
+    const startKey = startDate.toISOString().slice(0, 10);
+    const endKey = endDate.toISOString().slice(0, 10);
+    const metrics = await db.collection('listings').doc(listingId).collection('metrics')
+      .where(firebase.firestore.FieldPath.documentId(), '>=', startKey)
+      .where(firebase.firestore.FieldPath.documentId(), '<=', endKey)
+      .get();
+
+    metrics.forEach(doc => {
+      const data = doc.data() || {};
+      // Older tracking recorded five impression units per exposure. New events
+      // are stored separately in `views`, so both eras can be shown consistently.
+      const impressions = data.views !== undefined
+        ? Number(data.legacyImpressions || 0) + Number(data.views || 0)
+        : Number(data.impressions || 0) / 5;
+      const clicks = Number(data.clicks || 0);
+      results.daily[doc.id] = { impressions, clicks };
+      results.impressions += impressions;
+      results.clicks += clicks;
+    });
   } catch (e) {
-    console.error('getListingImpressions error', e);
-    return { impressions: 0, clicks: 0 };
+    console.error('getListingImpressions error', listingId, e);
+    throw e;
   }
+  return results;
 };
 
 // Daily reward helpers
@@ -472,7 +497,12 @@ window.firebaseApp.updateStore = async function(storeData) {
 auth.onAuthStateChanged(user => {
   if (user) {
     // Try flushing queued metrics when a user is present
-    try { window.flushPendingMetrics(); } catch (e) { console.error(e); }
+    try {
+      window.pendingMetricsFlush = window.flushPendingMetrics();
+    } catch (e) {
+      console.error(e);
+      window.pendingMetricsFlush = Promise.resolve();
+    }
   }
 });
 
