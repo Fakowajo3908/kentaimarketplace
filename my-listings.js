@@ -8,6 +8,14 @@ const ListingManager = {
     listings: [],
     currentUser: null,
     storeInfo: null,
+    analyticsDays: 7,
+    analyticsRequestId: 0,
+    analyticsListings: [],
+    analyticsLoadedDays: null,
+    analyticsUpdatedAt: null,
+    analyticsProgress: '',
+    analyticsManualRefresh: false,
+    analyticsStatus: 'loading',
     
     async init() {
         window.firebaseApp.auth.onAuthStateChanged(async (user) => {
@@ -59,6 +67,7 @@ const ListingManager = {
             if (snapshot.empty) {
                 this.listings = [];
                 this.render();
+                this.loadAnalytics();
                 return;
             }
 
@@ -113,8 +122,9 @@ const ListingManager = {
 
             // 5. Sort by newest first
             this.listings.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-            
+
             this.render();
+            this.loadAnalytics();
         } catch (error) {
             console.error("[Dashboard Error] Failed to refresh data:", error);
             this.showError("An error occurred while loading your products. Please refresh the page.");
@@ -275,6 +285,215 @@ const ListingManager = {
         alert(msg);
     },
 
+    getAnalyticsCacheKey(days) {
+        return `kentaiSellerAnalytics:${this.currentUser?.uid || 'unknown'}:${days}`;
+    },
+
+    readAnalyticsCache(days) {
+        try {
+            const value = sessionStorage.getItem(this.getAnalyticsCacheKey(days));
+            return value ? JSON.parse(value) : null;
+        } catch (error) {
+            console.warn('[Analytics] Could not read saved snapshot:', error);
+            return null;
+        }
+    },
+
+    writeAnalyticsCache(days, listings, updatedAt) {
+        try {
+            sessionStorage.setItem(this.getAnalyticsCacheKey(days), JSON.stringify({ listings, updatedAt }));
+        } catch (error) {
+            console.warn('[Analytics] Could not save snapshot:', error);
+        }
+    },
+
+    async loadAnalytics(days = this.analyticsDays, options = {}) {
+        const selectedDays = Number(days) === 30 ? 30 : 7;
+        this.analyticsDays = selectedDays;
+        const requestId = ++this.analyticsRequestId;
+        const saved = this.readAnalyticsCache(selectedDays);
+        const currentSnapshot = this.analyticsLoadedDays === selectedDays ? this.analyticsListings : null;
+        const snapshot = currentSnapshot || saved?.listings || [];
+        this.analyticsListings = snapshot;
+        this.analyticsLoadedDays = snapshot.length || currentSnapshot ? selectedDays : null;
+        this.analyticsUpdatedAt = currentSnapshot ? this.analyticsUpdatedAt : (saved?.updatedAt || null);
+        this.analyticsProgress = '';
+        this.analyticsStatus = snapshot.length ? 'updating' : 'loading';
+        if (options.manual) this.analyticsManualRefresh = true;
+        this.renderAnalytics();
+
+        const merged = new Map(snapshot.map(item => [item.id, item]));
+        let completed = 0;
+        let failed = 0;
+        let lastRender = Date.now();
+        try {
+            // Metrics flushing is useful, but must not hold the dashboard hostage.
+            if (window.pendingMetricsFlush) Promise.resolve(window.pendingMetricsFlush).catch(error => console.warn('[Analytics] Pending metric flush failed:', error));
+            await Promise.all(this.listings.map(async item => {
+                try {
+                    const metrics = await window.firebaseApp.getListingImpressions(item.id, selectedDays);
+                    if (requestId !== this.analyticsRequestId) return;
+                    merged.set(item.id, { ...item, analytics: metrics });
+                } catch (error) {
+                    failed += 1;
+                    console.warn('[Analytics] Could not load metrics for listing:', item.id, error);
+                } finally {
+                    completed += 1;
+                    if (requestId === this.analyticsRequestId && (Date.now() - lastRender >= 120 || completed === this.listings.length)) {
+                        this.analyticsListings = [...merged.values()];
+                        this.analyticsLoadedDays = selectedDays;
+                        this.analyticsProgress = `Loading activity for ${completed} of ${this.listings.length} listings…`;
+                        this.analyticsStatus = 'updating';
+                        this.renderAnalytics();
+                        lastRender = Date.now();
+                    }
+                }
+            }));
+            if (requestId !== this.analyticsRequestId) return;
+            this.analyticsListings = [...merged.values()];
+            this.analyticsLoadedDays = selectedDays;
+            this.analyticsProgress = '';
+            if (failed === 0) {
+                this.analyticsUpdatedAt = Date.now();
+                this.writeAnalyticsCache(selectedDays, this.analyticsListings, this.analyticsUpdatedAt);
+                this.analyticsStatus = 'ready';
+            } else {
+                this.analyticsStatus = this.analyticsListings.length ? 'partial' : 'error';
+            }
+        } catch (error) {
+            console.error('[Analytics] Failed to load seller metrics:', error);
+            if (requestId !== this.analyticsRequestId) return;
+            this.analyticsStatus = this.analyticsListings.length ? 'partial' : 'error';
+        } finally {
+            if (requestId === this.analyticsRequestId) {
+                this.analyticsManualRefresh = false;
+                this.renderAnalytics();
+            }
+        }
+    },
+
+    renderAnalytics() {
+        const status = document.getElementById('analyticsStatus');
+        const viewsEl = document.getElementById('analyticsViews');
+        const clicksEl = document.getElementById('analyticsClicks');
+        const ctrEl = document.getElementById('analyticsCtr');
+        const chart = document.getElementById('analyticsChart');
+        const topListings = document.getElementById('analyticsTopListings');
+        const rangeSelect = document.getElementById('analyticsRange');
+        const refreshButton = document.getElementById('analyticsRefreshButton');
+        if (!status || !chart || !topListings) return;
+
+        if (rangeSelect) rangeSelect.value = String(this.analyticsDays);
+        if (refreshButton) {
+            refreshButton.disabled = this.analyticsManualRefresh;
+            refreshButton.textContent = this.analyticsManualRefresh ? 'Refreshing…' : 'Refresh';
+        }
+        if (this.analyticsStatus === 'loading' && !this.analyticsListings.length) {
+            status.textContent = 'Loading listing analytics…';
+            return;
+        }
+        if (this.analyticsStatus === 'error' && !this.analyticsListings.length) {
+            status.textContent = 'Analytics could not be loaded. Check your connection and try again.';
+            return;
+        }
+
+        const totalViews = this.analyticsListings.reduce((sum, item) => sum + Number(item.analytics?.impressions || 0), 0);
+        const totalClicks = this.analyticsListings.reduce((sum, item) => sum + Number(item.analytics?.clicks || 0), 0);
+        const clickRate = totalViews > 0 ? (totalClicks / totalViews) * 100 : 0;
+        if (viewsEl) viewsEl.textContent = Math.round(totalViews).toLocaleString();
+        if (clicksEl) clicksEl.textContent = Math.round(totalClicks).toLocaleString();
+        if (ctrEl) ctrEl.textContent = `${clickRate.toFixed(1)}%`;
+
+        const dailyTotals = {};
+        const today = new Date();
+        for (let offset = this.analyticsDays - 1; offset >= 0; offset--) {
+            const day = new Date(today);
+            day.setUTCDate(day.getUTCDate() - offset);
+            const key = day.toISOString().slice(0, 10);
+            dailyTotals[key] = { views: 0, clicks: 0, date: day };
+        }
+        this.analyticsListings.forEach(item => {
+            Object.entries(item.analytics?.daily || {}).forEach(([key, metric]) => {
+                if (!dailyTotals[key]) return;
+                dailyTotals[key].views += Number(metric.impressions || 0);
+                dailyTotals[key].clicks += Number(metric.clicks || 0);
+            });
+        });
+
+        const daily = Object.entries(dailyTotals);
+        const width = 760;
+        const height = 220;
+        const left = 44;
+        const right = 16;
+        const top = 16;
+        const bottom = 38;
+        const plotWidth = width - left - right;
+        const plotHeight = height - top - bottom;
+        const maxValue = Math.max(1, ...daily.flatMap(([, metric]) => [metric.views, metric.clicks]));
+        const xAt = index => left + (daily.length <= 1 ? plotWidth / 2 : (index / (daily.length - 1)) * plotWidth);
+        const yAt = value => top + plotHeight - (Number(value || 0) / maxValue) * plotHeight;
+        const viewPoints = daily.map(([, metric], index) => `${xAt(index)},${yAt(metric.views)}`).join(' ');
+        const clickPoints = daily.map(([, metric], index) => `${xAt(index)},${yAt(metric.clicks)}`).join(' ');
+        const tickCount = Math.min(7, daily.length);
+        const tickIndexes = [...new Set(Array.from({ length: tickCount }, (_, index) => Math.round(index * (daily.length - 1) / Math.max(1, tickCount - 1))))];
+        const grid = [0, 0.5, 1].map(ratio => {
+            const y = top + plotHeight * ratio;
+            const value = Math.round(maxValue * (1 - ratio));
+            return `<line x1="${left}" y1="${y}" x2="${width - right}" y2="${y}" stroke="#e2e8f0" stroke-dasharray="3 4"/><text x="${left - 8}" y="${y + 4}" text-anchor="end" font-size="10" fill="#94a3b8">${value.toLocaleString()}</text>`;
+        }).join('');
+        const labels = tickIndexes.map(index => {
+            const metric = daily[index][1];
+            const label = metric.date.toLocaleDateString(undefined, this.analyticsDays === 7
+                ? { weekday: 'short', timeZone: 'UTC' }
+                : { month: 'short', day: 'numeric', timeZone: 'UTC' });
+            return `<text x="${xAt(index)}" y="${height - 10}" text-anchor="middle" font-size="10" fill="#64748b">${label}</text>`;
+        }).join('');
+        const viewDots = daily.map(([key, metric], index) => `<circle cx="${xAt(index)}" cy="${yAt(metric.views)}" r="3" fill="#f97316"><title>${key}: ${Math.round(metric.views)} views</title></circle>`).join('');
+        const clickDots = daily.map(([key, metric], index) => `<circle cx="${xAt(index)}" cy="${yAt(metric.clicks)}" r="3" fill="#3b82f6"><title>${key}: ${Math.round(metric.clicks)} clicks</title></circle>`).join('');
+        chart.innerHTML = `<svg viewBox="0 0 ${width} ${height}" class="h-52 w-full" role="img" aria-label="Daily views and clicks trend over the last ${this.analyticsDays} days">${grid}<polyline points="${viewPoints}" fill="none" stroke="#f97316" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><polyline points="${clickPoints}" fill="none" stroke="#3b82f6" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>${viewDots}${clickDots}${labels}</svg>`;
+
+        const ranked = [...this.analyticsListings].sort((a, b) => {
+            const clickDifference = Number(b.analytics?.clicks || 0) - Number(a.analytics?.clicks || 0);
+            return clickDifference || Number(b.analytics?.impressions || 0) - Number(a.analytics?.impressions || 0);
+        }).slice(0, 5);
+        topListings.innerHTML = ranked.length
+            ? ranked.map((item, index) => `<a href="item-detail.html?id=${encodeURIComponent(item.id)}" class="flex items-center justify-between gap-3 rounded-lg px-2 py-2 transition hover:bg-slate-50">
+                <span class="flex min-w-0 items-center gap-2">
+                  <span class="flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full bg-orange-50 text-[10px] font-black text-orange-700">${index + 1}</span>
+                  <span class="truncate text-xs font-bold text-slate-700">${this.escapeHtml(item.title || 'Untitled listing')}</span>
+                </span>
+                <span class="flex-shrink-0 text-right text-[10px] font-semibold text-slate-500">${Math.round(Number(item.analytics?.clicks || 0)).toLocaleString()} clicks<br>${Math.round(Number(item.analytics?.impressions || 0)).toLocaleString()} views</span>
+              </a>`).join('')
+            : '<p class="rounded-lg bg-slate-50 px-3 py-4 text-xs text-slate-500">Your listings will appear here once they receive activity.</p>';
+
+        const hasActivity = totalViews > 0 || totalClicks > 0;
+        const updated = this.analyticsUpdatedAt ? ` Updated ${new Date(this.analyticsUpdatedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.` : '';
+        if (this.analyticsStatus === 'updating') {
+            status.textContent = `${this.analyticsProgress || `Showing saved results while updating the last ${this.analyticsDays} days…`}${updated}`;
+        } else if (this.analyticsStatus === 'partial') {
+            status.textContent = `Some listing metrics could not be loaded. Showing available results; tap Refresh to try again.${updated}`;
+        } else {
+            status.textContent = (hasActivity
+                ? `Showing the last ${this.analyticsDays} days. Views are estimates; clicks count listing opens.`
+                : `No activity recorded in the last ${this.analyticsDays} days yet.`) + updated;
+        }
+    },
+
+    escapeHtml(value) {
+        return String(value).replace(/[&<>"']/g, character => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        }[character]));
+    },
+
+    setAnalyticsRange(days) {
+        this.loadAnalytics(days);
+    },
+
+    refreshAnalytics() {
+        if (this.analyticsManualRefresh) return;
+        return this.loadAnalytics(this.analyticsDays, { manual: true });
+    },
+
     openDeleteConfirm(listingId) {
         this.listingToDelete = listingId;
         const modal = document.getElementById('deleteModal');
@@ -305,6 +524,8 @@ window.renderListings = () => ListingManager.refreshData();
 window.openDeleteConfirm = (id) => ListingManager.openDeleteConfirm(id);
 window.cancelDelete = () => ListingManager.cancelDelete();
 window.confirmDelete = () => ListingManager.confirmDelete();
+window.setSellerAnalyticsRange = (days) => ListingManager.setAnalyticsRange(days);
+window.refreshSellerAnalytics = () => ListingManager.refreshAnalytics();
 
 // Initialize on Load
 window.addEventListener('load', () => ListingManager.init());
