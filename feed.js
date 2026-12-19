@@ -107,7 +107,7 @@ window.feedModule = {
         if (last !== today) {
           try {
             const pending = JSON.parse(localStorage.getItem('pendingMetrics') || '[]');
-            pending.push({ type: 'impression', itemId: item.id, count: 5, ts: Date.now() });
+            pending.push({ type: 'impression', itemId: item.id, count: 1, ts: Date.now() });
             localStorage.setItem('pendingMetrics', JSON.stringify(pending));
             localStorage.setItem(todayKey(item.id), today);
           } catch (e) { console.error('Error queueing daily impression:', e); }
@@ -399,19 +399,25 @@ window.feedModule = {
   async trackClick(itemId) {
     const detailUrl = `item-detail.html?id=${itemId}`;
     try {
-      if (window.localStorage) {
-        try {
-          const pending = JSON.parse(localStorage.getItem('pendingMetrics') || '[]');
-          pending.push({ type: 'click', itemId, count: 1, ts: Date.now() });
-          localStorage.setItem('pendingMetrics', JSON.stringify(pending));
-        } catch (e) {
-          console.error('Error queueing pending metric:', e);
-        }
+      const timestamp = Date.now();
+      const dateKey = new Date(timestamp).toISOString().slice(0, 10);
+      const listingRef = window.firebaseApp.db.collection('listings').doc(itemId);
+      const metricsRef = listingRef.collection('metrics').doc(dateKey);
+      const increment = firebase.firestore.FieldValue.increment(1);
+      const batch = window.firebaseApp.db.batch();
+      batch.update(listingRef, { clicks: increment });
+      batch.set(metricsRef, { clicks: increment }, { merge: true });
+      await batch.commit();
+    } catch (e) {
+      console.error("Error tracking click:", e);
+      try {
+        const pending = JSON.parse(localStorage.getItem('pendingMetrics') || '[]');
+        pending.push({ type: 'click', itemId, count: 1, ts: Date.now() });
+        localStorage.setItem('pendingMetrics', JSON.stringify(pending));
+      } catch (queueError) {
+        console.error('Error queueing pending click metric:', queueError);
       }
-      window.firebaseApp.db.collection('listings').doc(itemId).update({
-        clicks: firebase.firestore.FieldValue.increment(1)
-      }).catch(e => console.error("Error tracking click:", e));
-    } catch (e) { console.error("Error in trackClick:", e); }
+    }
     window.location.href = detailUrl;
   },
 
